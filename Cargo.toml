@@ -1,6 +1,6 @@
 [package]
 name = "matrix-discord-bridge"
-version = "1.0.4"
+version = "1.0.5"
 authors = ["Thomas Q <thmasqsa@gmail.com>"]
 edition = "2024"
 license = "AGPL-3.0-only"
