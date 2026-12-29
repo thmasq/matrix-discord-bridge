@@ -197,10 +197,17 @@ impl DiscordHandler {
             return String::new();
         }
 
+        // Regular user accounts cannot attach custom embeds in Discord; any embeds
+        // on their messages are auto-unfurled link previews (including "rich" embeds
+        // generated for sites like X/Twitter).
+        if !message.author.bot && message.webhook_id.is_none() {
+            return String::new();
+        }
+
         let mut embed_text = String::new();
 
         for embed in &message.embeds {
-            if embed.kind.as_deref() != Some("rich") {
+            if embed.kind.as_deref() != Some("rich") || embed.provider.is_some() {
                 continue;
             }
 
@@ -903,7 +910,7 @@ impl EventHandler for DiscordHandler {
     async fn message_update(
         &self,
         _ctx: Context,
-        _old_if_available: Option<Message>,
+        old_if_available: Option<Message>,
         new: Option<Message>,
         _event: MessageUpdateEvent,
     ) {
@@ -921,6 +928,32 @@ impl EventHandler for DiscordHandler {
         // Ignore our own webhooks
         if self.is_bridge_webhook(&new_msg) {
             return;
+        }
+
+        // Process the new content
+        let (mut content, emotes) = self.process_discord_message(&new_msg);
+
+        // Add embeds
+        let embed_text = Self::process_embeds(&new_msg);
+        if !embed_text.is_empty() {
+            content.push_str(&embed_text);
+        }
+
+        // Ignore updates that don't change the bridged content (e.g. Discord
+        // asynchronously attaching an unfurled link preview or pinning a message)
+        if let Some(old_msg) = old_if_available {
+            let (mut old_content, _) = self.process_discord_message(&old_msg);
+            let old_embed_text = Self::process_embeds(&old_msg);
+            if !old_embed_text.is_empty() {
+                old_content.push_str(&old_embed_text);
+            }
+            if content == old_content {
+                tracing::debug!(
+                    "Ignoring Discord message update {} with unchanged content",
+                    new_msg.id
+                );
+                return;
+            }
         }
 
         let channel_id_str = new_msg.channel_id.to_string();
@@ -980,15 +1013,6 @@ impl EventHandler for DiscordHandler {
         let mxid = self
             .matrix
             .matrixify_user(&new_msg.author.id.to_string(), None);
-
-        // Process the new content
-        let (mut content, emotes) = self.process_discord_message(&new_msg);
-
-        // Add embeds
-        let embed_text = Self::process_embeds(&new_msg);
-        if !embed_text.is_empty() {
-            content.push_str(&embed_text);
-        }
 
         let (plain_body, formatted_body) = MatrixClient::process_for_matrix(&content, &emotes);
 
@@ -1446,4 +1470,60 @@ pub async fn create_discord_client(
         .await?;
 
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serenity::model::channel::Embed;
+
+    fn make_embed(json: serde_json::Value) -> Embed {
+        serde_json::from_value(json).expect("valid embed JSON")
+    }
+
+    #[test]
+    fn strips_unfurled_rich_embed_from_user_message() {
+        let mut msg = Message::default();
+        msg.author.bot = false;
+        msg.webhook_id = None;
+        msg.content = "https://x.com/example/status/1234567890".to_string();
+        msg.embeds = vec![make_embed(serde_json::json!({
+            "type": "rich",
+            "url": "https://x.com/example/status/1234567890",
+            "author": { "name": "Example User (@example)" },
+            "description": "Example User (@example) on X",
+            "footer": { "text": "X" },
+            "image": { "url": "https://example.com/media/image.webp" }
+        }))];
+
+        assert_eq!(DiscordHandler::process_embeds(&msg), "");
+    }
+
+    #[test]
+    fn renders_custom_rich_embed_from_bot_message() {
+        let mut msg = Message::default();
+        msg.author.bot = true;
+        msg.embeds = vec![make_embed(serde_json::json!({
+            "type": "rich",
+            "title": "Server Status",
+            "description": "All systems operational"
+        }))];
+
+        let rendered = DiscordHandler::process_embeds(&msg);
+        assert!(rendered.contains("**Server Status**"));
+        assert!(rendered.contains("All systems operational"));
+    }
+
+    #[test]
+    fn strips_provider_unfurled_embed_even_on_bot_message() {
+        let mut msg = Message::default();
+        msg.author.bot = true;
+        msg.embeds = vec![make_embed(serde_json::json!({
+            "type": "rich",
+            "title": "Some Link",
+            "provider": { "name": "Example" }
+        }))];
+
+        assert_eq!(DiscordHandler::process_embeds(&msg), "");
+    }
 }
