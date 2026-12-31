@@ -584,6 +584,66 @@ impl AppService {
         Ok(())
     }
 
+    /// Extracts the attachment filename and optional caption `(plain_body, formatted_body)`
+    /// from a Matrix media event's `content` (MSC2530 / Matrix v1.10+).
+    ///
+    /// When `filename` is present, it is the true filename and `body` (plus optional
+    /// `formatted_body`) is treated as a caption if it differs from `filename` or carries
+    /// distinct HTML formatting. When `filename` is absent (legacy clients), `body` is
+    /// the filename and there is no caption.
+    fn extract_media_filename_and_caption(
+        content: &Value,
+    ) -> (String, Option<(String, Option<String>)>) {
+        let is_reply = content
+            .get("m.relates_to")
+            .and_then(|r| r.get("m.in_reply_to"))
+            .is_some();
+
+        let raw_body = content["body"].as_str().unwrap_or("");
+        let raw_formatted = content["formatted_body"].as_str();
+
+        let actual_body = if is_reply {
+            Self::strip_matrix_reply_fallback(raw_body)
+        } else {
+            raw_body.to_string()
+        };
+
+        let actual_formatted = raw_formatted.map(|fb| {
+            if is_reply {
+                Self::strip_matrix_reply_fallback_html(fb)
+            } else {
+                fb.to_string()
+            }
+        });
+
+        let raw_filename = content["filename"].as_str().filter(|s| !s.is_empty());
+
+        if let Some(filename) = raw_filename {
+            let has_distinct_formatted = actual_formatted
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|f| !f.is_empty() && f != filename);
+
+            let has_caption = (!actual_body.trim().is_empty() && actual_body != filename)
+                || has_distinct_formatted;
+
+            let caption = if has_caption {
+                Some((actual_body, actual_formatted))
+            } else {
+                None
+            };
+
+            (filename.to_string(), caption)
+        } else {
+            let filename = if actual_body.is_empty() {
+                "attachment".to_string()
+            } else {
+                actual_body
+            };
+            (filename, None)
+        }
+    }
+
     async fn forward_media_to_discord(
         &self,
         room_id: &str,
@@ -597,22 +657,24 @@ impl AppService {
             .as_str()
             .ok_or_else(|| BridgeError::Matrix("Media message missing url field".to_string()))?;
 
-        let original_body = content["body"].as_str().unwrap_or("attachment");
+        let (base_filename, caption) = Self::extract_media_filename_and_caption(content);
 
         let is_msc4193_spoiler = content["page.codeberg.everypizza.msc4193.spoiler"]
             .as_bool()
             .unwrap_or(false);
 
-        let is_spoiler = original_body.starts_with("SPOILER_")
-            || original_body.starts_with("spoiler_")
+        let is_spoiler = base_filename.starts_with("SPOILER_")
+            || base_filename.starts_with("spoiler_")
             || is_msc4193_spoiler;
 
-        let mut filename = original_body.to_string();
+        let mut filename = base_filename.clone();
         if is_spoiler && !filename.starts_with("SPOILER_") {
-            filename = format!("SPOILER_{}", original_body.trim_start_matches("spoiler_"));
+            filename = format!("SPOILER_{}", base_filename.trim_start_matches("spoiler_"));
         }
 
-        let message_content = "";
+        let message_content = caption.map_or_else(String::new, |(body, formatted)| {
+            self.process_matrix_text_for_discord(&body, formatted.as_deref())
+        });
 
         let file_body = self.download_mxc_stream(url).await?;
 
@@ -638,7 +700,7 @@ impl AppService {
         let discord_msg_id = self
             .send_webhook_with_stream(
                 &webhook,
-                message_content,
+                &message_content,
                 display_name,
                 avatar_url.as_deref(),
                 &filename,
@@ -675,10 +737,21 @@ impl AppService {
             .get("m.new_content")
             .ok_or_else(|| BridgeError::Matrix("Edit missing m.new_content".to_string()))?;
 
-        let body = new_content["body"].as_str().unwrap_or("");
-        let formatted_body = new_content["formatted_body"].as_str();
+        let is_media_edit = matches!(
+            new_content["msgtype"].as_str(),
+            Some("m.image" | "m.file" | "m.video" | "m.audio")
+        );
 
-        let processed_body = self.process_matrix_text_for_discord(body, formatted_body);
+        let processed_body = if is_media_edit {
+            let (_filename, caption) = Self::extract_media_filename_and_caption(new_content);
+            caption.map_or_else(String::new, |(body, formatted)| {
+                self.process_matrix_text_for_discord(&body, formatted.as_deref())
+            })
+        } else {
+            let body = new_content["body"].as_str().unwrap_or("");
+            let formatted_body = new_content["formatted_body"].as_str();
+            self.process_matrix_text_for_discord(body, formatted_body)
+        };
 
         let bridge = self
             .db
@@ -2014,4 +2087,110 @@ async fn get_lru_webhook_index(channel_id: &str, sender: &str) -> usize {
     // 3. Reassign the oldest/empty slot to the new sender
     pool[oldest_idx] = (sender.to_string(), now);
     oldest_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_filename_and_html_caption_from_media_event() {
+        let content = json!({
+            "body": "Huh, images can have captions?",
+            "filename": "image.png",
+            "format": "org.matrix.custom.html",
+            "formatted_body": "<p>Huh, images can have captions?</p>",
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc123"
+        });
+
+        let (filename, caption) = AppService::extract_media_filename_and_caption(&content);
+        assert_eq!(filename, "image.png");
+        assert_eq!(
+            caption,
+            Some((
+                "Huh, images can have captions?".to_string(),
+                Some("<p>Huh, images can have captions?</p>".to_string())
+            ))
+        );
+    }
+
+    #[test]
+    fn extracts_filename_and_plain_caption_from_media_event() {
+        let content = json!({
+            "body": "Look at this photo",
+            "filename": "photo.jpg",
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc123"
+        });
+
+        let (filename, caption) = AppService::extract_media_filename_and_caption(&content);
+        assert_eq!(filename, "photo.jpg");
+        assert_eq!(caption, Some(("Look at this photo".to_string(), None)));
+    }
+
+    #[test]
+    fn treats_matching_filename_and_body_as_uncaptioned() {
+        let content = json!({
+            "body": "image.png",
+            "filename": "image.png",
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc123"
+        });
+
+        let (filename, caption) = AppService::extract_media_filename_and_caption(&content);
+        assert_eq!(filename, "image.png");
+        assert_eq!(caption, None);
+    }
+
+    #[test]
+    fn treats_legacy_media_without_filename_field_as_uncaptioned() {
+        let content = json!({
+            "body": "legacy.png",
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc123"
+        });
+
+        let (filename, caption) = AppService::extract_media_filename_and_caption(&content);
+        assert_eq!(filename, "legacy.png");
+        assert_eq!(caption, None);
+    }
+
+    #[test]
+    fn strips_reply_fallback_from_captioned_and_uncaptioned_media() {
+        let captioned_reply = json!({
+            "body": "> <@alice:example.org> hello\n\nNice picture!",
+            "filename": "pic.png",
+            "format": "org.matrix.custom.html",
+            "formatted_body": "<mx-reply><blockquote>hello</blockquote></mx-reply><p>Nice picture!</p>",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$orig" } },
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc123"
+        });
+
+        let (filename, caption) = AppService::extract_media_filename_and_caption(&captioned_reply);
+        assert_eq!(filename, "pic.png");
+        assert_eq!(
+            caption,
+            Some((
+                "Nice picture!".to_string(),
+                Some("<p>Nice picture!</p>".to_string())
+            ))
+        );
+
+        let uncaptioned_reply = json!({
+            "body": "> <@alice:example.org> hello\n\npic.png",
+            "filename": "pic.png",
+            "format": "org.matrix.custom.html",
+            "formatted_body": "<mx-reply><blockquote>hello</blockquote></mx-reply>pic.png",
+            "m.relates_to": { "m.in_reply_to": { "event_id": "$orig" } },
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc123"
+        });
+
+        let (filename, caption) =
+            AppService::extract_media_filename_and_caption(&uncaptioned_reply);
+        assert_eq!(filename, "pic.png");
+        assert_eq!(caption, None);
+    }
 }

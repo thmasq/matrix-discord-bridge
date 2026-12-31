@@ -45,6 +45,12 @@ pub struct MatrixEvent {
     pub in_reply_to: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaCaption {
+    pub body: String,
+    pub formatted_body: Option<String>,
+}
+
 #[allow(dead_code)]
 impl MatrixClient {
     pub fn new(config: Config, db: Database, cache: Cache) -> Self {
@@ -613,6 +619,105 @@ impl MatrixClient {
         Ok(resp["event_id"].as_str().unwrap().to_string())
     }
 
+    fn build_media_caption_edit_content(
+        original_content: &Value,
+        original_event_id: &str,
+        plain_body: &str,
+        formatted_body: &str,
+    ) -> Option<Value> {
+        let msgtype = original_content["msgtype"].as_str()?;
+        if !matches!(msgtype, "m.image" | "m.video" | "m.audio" | "m.file") {
+            return None;
+        }
+        let url = original_content["url"].as_str()?;
+        let filename = original_content["filename"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| original_content["body"].as_str())
+            .unwrap_or("attachment");
+
+        let mut new_content = json!({
+            "msgtype": msgtype,
+            "url": url,
+            "filename": filename,
+        });
+
+        if let Some(info) = original_content.get("info") {
+            new_content["info"] = info.clone();
+        }
+
+        if let Some(spoiler) = original_content.get("page.codeberg.everypizza.msc4193.spoiler") {
+            new_content["page.codeberg.everypizza.msc4193.spoiler"] = spoiler.clone();
+        }
+
+        if plain_body.trim().is_empty() {
+            new_content["body"] = json!(filename);
+        } else {
+            new_content["body"] = json!(plain_body);
+            if formatted_body != plain_body {
+                new_content["format"] = json!("org.matrix.custom.html");
+                new_content["formatted_body"] = json!(formatted_body);
+            }
+        }
+
+        let mut content_json = new_content.clone();
+        content_json["m.new_content"] = new_content;
+        content_json["m.relates_to"] = json!({
+            "rel_type": "m.replace",
+            "event_id": original_event_id
+        });
+
+        if let Some(body) = content_json["body"].as_str() {
+            content_json["body"] = json!(format!("* {body}"));
+        }
+        if let Some(fb) = content_json["formatted_body"].as_str() {
+            content_json["formatted_body"] = json!(format!("* {fb}"));
+        }
+
+        Some(content_json)
+    }
+
+    /// Edits the caption of an existing Matrix media event while preserving its
+    /// `msgtype`, `url`, `filename`, `info`, and spoiler fields.
+    /// Returns `Ok(None)` if the original event is not a media event.
+    pub async fn send_media_caption_edit(
+        &self,
+        room_id: &str,
+        original_event_id: &str,
+        plain_body: &str,
+        formatted_body: &str,
+        mxid: Option<&str>,
+    ) -> Result<Option<String>> {
+        let original_content = self
+            .get_event_raw_content(room_id, original_event_id)
+            .await?;
+
+        let Some(content_json) = Self::build_media_caption_edit_content(
+            &original_content,
+            original_event_id,
+            plain_body,
+            formatted_body,
+        ) else {
+            return Ok(None);
+        };
+
+        let txn_id = uuid::Uuid::new_v4();
+        let resp = self
+            .send_request(
+                Method::PUT,
+                &format!(
+                    "/rooms/{}/send/m.room.message/{}",
+                    urlencoding::encode(room_id),
+                    txn_id
+                ),
+                Some(content_json),
+                mxid,
+            )
+            .await?;
+
+        Ok(Some(resp["event_id"].as_str().unwrap().to_string()))
+    }
+
     pub async fn send_reaction(
         &self,
         room_id: &str,
@@ -653,11 +758,55 @@ impl MatrixClient {
         Ok(resp["event_id"].as_str().unwrap().to_string())
     }
 
+    fn build_media_event_content(
+        attachment: &AttachmentInfo,
+        mxc_url: &str,
+        actual_size: usize,
+        caption: Option<&MediaCaption>,
+        reply_to_event_id: Option<&str>,
+    ) -> Value {
+        let (msgtype, extra_info) = Self::determine_media_type(attachment, mxc_url, actual_size);
+
+        let mut content = json!({
+            "msgtype": msgtype,
+            "body": attachment.filename,
+            "filename": attachment.filename,
+            "url": mxc_url,
+            "info": extra_info
+        });
+
+        if let Some(cap) = caption {
+            content["body"] = json!(cap.body);
+            if let Some(formatted) = &cap.formatted_body {
+                content["format"] = json!("org.matrix.custom.html");
+                content["formatted_body"] = json!(formatted);
+            }
+        }
+
+        if let Some(event_id) = reply_to_event_id {
+            content["m.relates_to"] = json!({
+                "m.in_reply_to": {
+                    "event_id": event_id
+                }
+            });
+        }
+
+        if attachment.filename.starts_with("SPOILER_")
+            || attachment.filename.starts_with("spoiler_")
+        {
+            content["page.codeberg.everypizza.msc4193.spoiler"] = json!(true);
+        }
+
+        content
+    }
+
     pub async fn send_media(
         &self,
         room_id: &str,
         mxid: &str,
         attachment: &AttachmentInfo,
+        caption: Option<&MediaCaption>,
+        reply_to_event_id: Option<&str>,
     ) -> Result<String> {
         let uri: hyper::Uri = attachment
             .url
@@ -721,21 +870,13 @@ impl MatrixClient {
 
         let mxc_url = upload_resp["content_uri"].as_str().unwrap();
 
-        // Determine message type based on content type
-        let (msgtype, extra_info) = Self::determine_media_type(attachment, mxc_url, actual_size);
-
-        let mut content = json!({
-            "msgtype": msgtype,
-            "body": attachment.filename,
-            "url": mxc_url,
-            "info": extra_info
-        });
-
-        if attachment.filename.starts_with("SPOILER_")
-            || attachment.filename.starts_with("spoiler_")
-        {
-            content["page.codeberg.everypizza.msc4193.spoiler"] = json!(true);
-        }
+        let content = Self::build_media_event_content(
+            attachment,
+            mxc_url,
+            actual_size,
+            caption,
+            reply_to_event_id,
+        );
 
         let txn_id = uuid::Uuid::new_v4();
         let resp = self
@@ -1161,6 +1302,23 @@ impl MatrixClient {
             .map_or_else(|| Ok(false), |joined| Ok(joined.contains_key(mxid)))
     }
 
+    pub async fn get_event_raw_content(&self, room_id: &str, event_id: &str) -> Result<Value> {
+        let resp = self
+            .send_request(
+                Method::GET,
+                &format!(
+                    "/rooms/{}/event/{}",
+                    urlencoding::encode(room_id),
+                    urlencoding::encode(event_id)
+                ),
+                None,
+                Some(&self.config.full_user_id()),
+            )
+            .await?;
+
+        Ok(resp.get("content").cloned().unwrap_or_else(|| json!({})))
+    }
+
     pub async fn get_event(&self, room_id: &str, event_id: &str) -> Result<MatrixEvent> {
         let resp = self
             .send_request(
@@ -1402,5 +1560,138 @@ impl MatrixClient {
         json.get("chunk")
             .and_then(|c| c.as_array())
             .map_or_else(|| Ok(Vec::new()), |chunk| Ok(chunk.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_image_attachment(filename: &str) -> AttachmentInfo {
+        AttachmentInfo {
+            url: "https://cdn.discordapp.com/attachments/1/2/image.png".to_string(),
+            filename: filename.to_string(),
+            content_type: Some("image/png".to_string()),
+            size: 1234,
+            width: Some(640),
+            height: Some(480),
+        }
+    }
+
+    #[test]
+    fn builds_uncaptioned_media_with_filename() {
+        let att = sample_image_attachment("image.png");
+        let content = MatrixClient::build_media_event_content(
+            &att,
+            "mxc://example.org/abc",
+            1234,
+            None,
+            None,
+        );
+
+        assert_eq!(content["msgtype"], "m.image");
+        assert_eq!(content["filename"], "image.png");
+        assert_eq!(content["body"], "image.png");
+        assert!(content.get("formatted_body").is_none());
+        assert!(content.get("m.relates_to").is_none());
+    }
+
+    #[test]
+    fn builds_captioned_media_with_html_and_reply() {
+        let att = sample_image_attachment("SPOILER_cat.png");
+        let caption = MediaCaption {
+            body: "Check out **this** cat!".to_string(),
+            formatted_body: Some("Check out <strong>this</strong> cat!".to_string()),
+        };
+
+        let content = MatrixClient::build_media_event_content(
+            &att,
+            "mxc://example.org/abc",
+            1234,
+            Some(&caption),
+            Some("$parent_event"),
+        );
+
+        assert_eq!(content["msgtype"], "m.image");
+        assert_eq!(content["filename"], "SPOILER_cat.png");
+        assert_eq!(content["body"], "Check out **this** cat!");
+        assert_eq!(content["format"], "org.matrix.custom.html");
+        assert_eq!(
+            content["formatted_body"],
+            "Check out <strong>this</strong> cat!"
+        );
+        assert_eq!(
+            content["m.relates_to"]["m.in_reply_to"]["event_id"],
+            "$parent_event"
+        );
+        assert_eq!(
+            content["page.codeberg.everypizza.msc4193.spoiler"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn builds_media_caption_edit_preserving_media_fields() {
+        let original = json!({
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc",
+            "filename": "cat.png",
+            "body": "Old caption",
+            "info": { "mimetype": "image/png", "size": 1234 },
+            "page.codeberg.everypizza.msc4193.spoiler": true
+        });
+
+        let edit = MatrixClient::build_media_caption_edit_content(
+            &original,
+            "$orig_id",
+            "New **caption**",
+            "New <strong>caption</strong>",
+        )
+        .expect("should produce media edit");
+
+        assert_eq!(edit["m.relates_to"]["rel_type"], "m.replace");
+        assert_eq!(edit["m.relates_to"]["event_id"], "$orig_id");
+        assert_eq!(edit["m.new_content"]["msgtype"], "m.image");
+        assert_eq!(edit["m.new_content"]["url"], "mxc://example.org/abc");
+        assert_eq!(edit["m.new_content"]["filename"], "cat.png");
+        assert_eq!(edit["m.new_content"]["body"], "New **caption**");
+        assert_eq!(
+            edit["m.new_content"]["formatted_body"],
+            "New <strong>caption</strong>"
+        );
+        assert_eq!(
+            edit["m.new_content"]["page.codeberg.everypizza.msc4193.spoiler"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn clearing_media_caption_on_edit_restores_filename_body() {
+        let original = json!({
+            "msgtype": "m.image",
+            "url": "mxc://example.org/abc",
+            "filename": "cat.png",
+            "body": "Old caption"
+        });
+
+        let edit = MatrixClient::build_media_caption_edit_content(&original, "$orig_id", "", "")
+            .expect("should produce media edit");
+
+        assert_eq!(edit["m.new_content"]["body"], "cat.png");
+        assert_eq!(edit["m.new_content"]["filename"], "cat.png");
+        assert!(edit["m.new_content"].get("formatted_body").is_none());
+    }
+
+    #[test]
+    fn media_caption_edit_ignores_non_media_events() {
+        let text_event = json!({
+            "msgtype": "m.text",
+            "body": "Hello"
+        });
+
+        assert!(
+            MatrixClient::build_media_caption_edit_content(&text_event, "$orig", "Hi", "Hi")
+                .is_none()
+        );
     }
 }

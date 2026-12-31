@@ -1,4 +1,9 @@
-use crate::{cache::Cache, config::Config, db::Database, matrix_client::MatrixClient};
+use crate::{
+    cache::Cache,
+    config::Config,
+    db::Database,
+    matrix_client::{MatrixClient, MediaCaption},
+};
 use ruma::events::room::message::RoomMessageEventContent;
 use serenity::{
     Client,
@@ -428,11 +433,20 @@ impl DiscordHandler {
         room_id: &str,
         mxid: &str,
         attachments: Vec<AttachmentInfo>,
+        first_caption: Option<&MediaCaption>,
+        reply_to_event_id: Option<&str>,
     ) -> crate::error::Result<Vec<String>> {
         let mut event_ids = Vec::new();
 
-        for attachment in attachments {
-            match self.matrix.send_media(room_id, mxid, &attachment).await {
+        for (idx, attachment) in attachments.into_iter().enumerate() {
+            let caption = if idx == 0 { first_caption } else { None };
+            let reply_to = if idx == 0 { reply_to_event_id } else { None };
+
+            match self
+                .matrix
+                .send_media(room_id, mxid, &attachment, caption, reply_to)
+                .await
+            {
                 Ok(event_id) => {
                     tracing::info!(
                         "Sent attachment {} to Matrix as {}",
@@ -478,15 +492,13 @@ impl DiscordHandler {
         regex.replace_all(html, "").to_string()
     }
 
-    #[allow(clippy::too_many_lines)]
-    async fn create_matrix_message_content_with_emojis(
+    async fn resolve_matrix_emojis(
         &self,
         room_id: &str,
         content: &str,
         discord_emotes: &HashMap<String, String>,
-        reply_to_event_id: Option<String>,
         mxid: Option<&str>,
-    ) -> RoomMessageEventContent {
+    ) -> HashMap<String, String> {
         // Get Matrix room's custom emojis
         let room_emojis = self
             .matrix
@@ -549,6 +561,22 @@ impl DiscordHandler {
                 matched_emojis.insert(emote_name.to_string(), mxc_url.clone());
             }
         }
+
+        matched_emojis
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn create_matrix_message_content_with_emojis(
+        &self,
+        room_id: &str,
+        content: &str,
+        discord_emotes: &HashMap<String, String>,
+        reply_to_event_id: Option<String>,
+        mxid: Option<&str>,
+    ) -> RoomMessageEventContent {
+        let matched_emojis = self
+            .resolve_matrix_emojis(room_id, content, discord_emotes, mxid)
+            .await;
 
         // Process markdown and emotes
         let (plain_body, formatted_body) =
@@ -819,57 +847,136 @@ impl EventHandler for DiscordHandler {
             }
         }
 
-        // Send text message if there's content
-        let mut message_event_id = None;
-        if !content.trim().is_empty() {
-            let msg_content = self
-                .create_matrix_message_content_with_emojis(
-                    &room_id,
-                    &content,
-                    &emotes,
-                    reply_to_event_id,
-                    Some(&mxid),
-                )
+        let attachments = Self::process_attachments(&message);
+        let has_text = !content.trim().is_empty();
+
+        if has_text && attachments.len() == 1 {
+            // Send text + single attachment together as a captioned Matrix media event (MSC2530)
+            let matched_emojis = self
+                .resolve_matrix_emojis(&room_id, &content, &emotes, Some(&mxid))
                 .await;
+            let (plain_body, formatted_body) =
+                MatrixClient::process_for_matrix(&content, &matched_emojis);
+            let caption = MediaCaption {
+                formatted_body: (formatted_body != plain_body).then_some(formatted_body),
+                body: plain_body,
+            };
 
             match self
                 .matrix
-                .send_message(&room_id, msg_content, Some(&mxid))
+                .send_media(
+                    &room_id,
+                    &mxid,
+                    &attachments[0],
+                    Some(&caption),
+                    reply_to_event_id.as_deref(),
+                )
                 .await
             {
                 Ok(event_id) => {
                     tracing::info!(
-                        "Forwarded Discord message {} to Matrix event {}",
+                        "Forwarded Discord message {} with captioned attachment {} to Matrix event {}",
                         message.id,
+                        attachments[0].filename,
                         event_id
                     );
-                    message_event_id = Some(event_id.clone());
-
                     self.cache
                         .insert_message_mapping(event_id, message.id.to_string());
                 }
                 Err(e) => {
-                    tracing::error!("Failed to send message to Matrix room {}: {}", room_id, e);
-                }
-            }
-        }
-
-        // Send attachments as separate messages
-        let attachments = Self::process_attachments(&message);
-        if !attachments.is_empty() {
-            match self
-                .send_attachments_to_matrix(&room_id, &mxid, attachments)
-                .await
-            {
-                Ok(event_ids) => {
-                    // Cache first attachment event ID if we don't have a text message
-                    if message_event_id.is_none() && !event_ids.is_empty() {
-                        self.cache
-                            .insert_message_mapping(event_ids[0].clone(), message.id.to_string());
+                    tracing::error!(
+                        "Failed to send captioned attachment {}: {}",
+                        attachments[0].filename,
+                        e
+                    );
+                    // Fall back to sending the text so the user's message isn't lost
+                    let msg_content = self
+                        .create_matrix_message_content_with_emojis(
+                            &room_id,
+                            &content,
+                            &emotes,
+                            reply_to_event_id,
+                            Some(&mxid),
+                        )
+                        .await;
+                    match self
+                        .matrix
+                        .send_message(&room_id, msg_content, Some(&mxid))
+                        .await
+                    {
+                        Ok(event_id) => {
+                            self.cache
+                                .insert_message_mapping(event_id, message.id.to_string());
+                        }
+                        Err(err) => {
+                            tracing::error!(
+                                "Failed to send fallback text message to Matrix room {}: {}",
+                                room_id,
+                                err
+                            );
+                        }
                     }
                 }
-                Err(e) => {
-                    tracing::error!("Failed to send attachments: {}", e);
+            }
+        } else {
+            let mut message_event_id = None;
+
+            // Send text message if there's content
+            if has_text {
+                let msg_content = self
+                    .create_matrix_message_content_with_emojis(
+                        &room_id,
+                        &content,
+                        &emotes,
+                        reply_to_event_id.clone(),
+                        Some(&mxid),
+                    )
+                    .await;
+
+                match self
+                    .matrix
+                    .send_message(&room_id, msg_content, Some(&mxid))
+                    .await
+                {
+                    Ok(event_id) => {
+                        tracing::info!(
+                            "Forwarded Discord message {} to Matrix event {}",
+                            message.id,
+                            event_id
+                        );
+                        message_event_id = Some(event_id.clone());
+
+                        self.cache
+                            .insert_message_mapping(event_id, message.id.to_string());
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to send message to Matrix room {}: {}", room_id, e);
+                    }
+                }
+            }
+
+            // Send attachments as separate messages
+            if !attachments.is_empty() {
+                let attachment_reply = if message_event_id.is_none() {
+                    reply_to_event_id.as_deref()
+                } else {
+                    None
+                };
+
+                match self
+                    .send_attachments_to_matrix(&room_id, &mxid, attachments, None, attachment_reply)
+                    .await
+                {
+                    Ok(event_ids) => {
+                        // Cache first attachment event ID if we don't have a text message
+                        if message_event_id.is_none() && !event_ids.is_empty() {
+                            self.cache
+                                .insert_message_mapping(event_ids[0].clone(), message.id.to_string());
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to send attachments: {}", e);
+                    }
                 }
             }
         }
@@ -891,14 +998,8 @@ impl EventHandler for DiscordHandler {
                         event_id
                     );
 
-                    // Move event_id here — this is the one and only move
-                    message_event_id = Some(event_id);
-
-                    // Now borrow from message_event_id instead of owning again
-                    if let Some(ref eid) = message_event_id {
-                        self.cache
-                            .insert_message_mapping(eid.clone(), message.id.to_string());
-                    }
+                    self.cache
+                        .insert_message_mapping(event_id, message.id.to_string());
                 }
                 Err(e) => {
                     tracing::error!("Failed to send sticker to Matrix: {}", e);
@@ -1014,7 +1115,40 @@ impl EventHandler for DiscordHandler {
             .matrix
             .matrixify_user(&new_msg.author.id.to_string(), None);
 
-        let (plain_body, formatted_body) = MatrixClient::process_for_matrix(&content, &emotes);
+        let matched_emojis = self
+            .resolve_matrix_emojis(&room_id, &content, &emotes, Some(&mxid))
+            .await;
+
+        let (plain_body, formatted_body) =
+            MatrixClient::process_for_matrix(&content, &matched_emojis);
+
+        if new_msg.attachments.len() == 1 {
+            match self
+                .matrix
+                .send_media_caption_edit(
+                    &room_id,
+                    &matrix_event_id,
+                    &plain_body,
+                    &formatted_body,
+                    Some(&mxid),
+                )
+                .await
+            {
+                Ok(Some(new_event_id)) => {
+                    tracing::info!(
+                        "Sent Matrix media caption edit {} for Discord message {}",
+                        new_event_id,
+                        new_msg.id
+                    );
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::error!("Failed to send media caption edit to Matrix: {}", e);
+                    return;
+                }
+            }
+        }
 
         let new_content = if formatted_body == plain_body {
             RoomMessageEventContent::text_plain(plain_body)
